@@ -783,7 +783,68 @@ describe("CareerBridge independent PASSID institution app", () => {
     const userRateLimitCount = db.prepare("SELECT COUNT(*) AS count FROM security_rate_limit_events WHERE action='passid_session' AND key_hash=?").get(userKeyHash) as any;
     const networkRateLimitCount = db.prepare("SELECT COUNT(*) AS count FROM security_rate_limit_events WHERE action='passid_session_network' AND key_hash=?").get(networkKeyHash) as any;
     expect(userRateLimitCount.count).toBe(1);
-    expect(networkRateLimitCount.count).toBe(1);
+    expect(networkRateLimitCount.count).toBe(0);
+  });
+
+  it("does not let the shared unknown-client bucket block a candidate", async () => {
+    const db = new Database(":memory:");
+    migrate(db);
+    seed(db);
+    const created = createCareerBridgeApp({ env: baseEnv, db, passidClient: mockPassid() });
+    const auth = await login(created.app, "amara@careerbridge.test");
+    const application = await applyToDemoJob(created.app, auth);
+    const networkKeyHash = hmac("passid_session_network:unknown-client", baseEnv.SESSION_SECRET);
+    const insert = db.prepare("INSERT INTO security_rate_limit_events (id,action,key_hash,created_at) VALUES (?,?,?,?)");
+    for (let i = 0; i < 300; i++) insert.run(randomId("rate"), "passid_session_network", networkKeyHash, Date.now());
+
+    const res = await created.app.request("/api/passid/connect/sessions", {
+      method: "POST",
+      headers: { Cookie: auth.cookie, "Content-Type": "application/json", "X-CSRF-Token": auth.csrf },
+      body: JSON.stringify({ application_id: application.id }),
+    });
+    expect(res.status).toBe(200);
+  });
+
+  it("keeps the per-candidate PASSID limit when no client address is available", async () => {
+    const db = new Database(":memory:");
+    migrate(db);
+    seed(db);
+    const created = createCareerBridgeApp({ env: baseEnv, db, passidClient: mockPassid() });
+    const auth = await login(created.app, "amara@careerbridge.test");
+    const application = await applyToDemoJob(created.app, auth);
+    const userKeyHash = hmac(`passid_session:${auth.user.id}`, baseEnv.SESSION_SECRET);
+    const insert = db.prepare("INSERT INTO security_rate_limit_events (id,action,key_hash,created_at) VALUES (?,?,?,?)");
+    for (let i = 0; i < 50; i++) insert.run(randomId("rate"), "passid_session", userKeyHash, Date.now());
+
+    const res = await created.app.request("/api/passid/connect/sessions", {
+      method: "POST",
+      headers: { Cookie: auth.cookie, "Content-Type": "application/json", "X-CSRF-Token": auth.csrf },
+      body: JSON.stringify({ application_id: application.id }),
+    });
+    expect(res.status).toBe(429);
+    expect((await res.json() as any).error).toBe("passid_session_rate_limited");
+  });
+
+  it("does not charge a candidate when a known network is already at its session limit", async () => {
+    const db = new Database(":memory:");
+    migrate(db);
+    seed(db);
+    const created = createCareerBridgeApp({ env: baseEnv, db, passidClient: mockPassid() });
+    const auth = await login(created.app, "amara@careerbridge.test");
+    const application = await applyToDemoJob(created.app, auth);
+    const networkKeyHash = hmac("passid_session_network:192.0.2.1", baseEnv.SESSION_SECRET);
+    const userKeyHash = hmac(`passid_session:${auth.user.id}`, baseEnv.SESSION_SECRET);
+    const insert = db.prepare("INSERT INTO security_rate_limit_events (id,action,key_hash,created_at) VALUES (?,?,?,?)");
+    for (let i = 0; i < 300; i++) insert.run(randomId("rate"), "passid_session_network", networkKeyHash, Date.now());
+
+    const res = await created.app.request("/api/passid/connect/sessions", {
+      method: "POST",
+      headers: { Cookie: auth.cookie, "Content-Type": "application/json", "X-CSRF-Token": auth.csrf, "X-Real-IP": "192.0.2.1" },
+      body: JSON.stringify({ application_id: application.id }),
+    });
+    expect(res.status).toBe(429);
+    expect(Number(res.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect((db.prepare("SELECT COUNT(*) AS count FROM security_rate_limit_events WHERE action='passid_session' AND key_hash=?").get(userKeyHash) as any).count).toBe(0);
   });
 
   it("uses PKCE and exchanges the one-time code before trusting a live callback", async () => {

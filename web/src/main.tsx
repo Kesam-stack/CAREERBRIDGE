@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, Link, NavLink, Route, Routes, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { ArrowRightLeft, BadgeCheck, BriefcaseBusiness, Building2, CalendarClock, CheckCircle2, ChevronRight, ClipboardList, Copy, ExternalLink, KeyRound, Landmark, Layers3, LockKeyhole, ReceiptText, Search, ShieldCheck, Smartphone, Sparkles, UserRoundCheck, UsersRound, WalletCards, Webhook, XCircle } from "lucide-react";
@@ -71,7 +71,7 @@ function authErrorMessage(body: any, fallback: string) {
     invalid_credentials: "The email or password is incorrect. If you do not have an account yet, create one first.",
     invalid_login: "Enter a valid email address and password.",
     signup_rate_limited: "Too many signup attempts were made from this network. Please wait and try again.",
-    passid_session_rate_limited: "Too many PASSID sessions were requested. Please wait before trying again.",
+    passid_session_rate_limited: "CareerBridge is temporarily limiting new PASSID sessions. Please wait before trying again.",
     passid_already_connected: "PASSID is already connected for this application.",
     passid_identity_conflict: "This account needs identity review before PASSID can be used again.",
   };
@@ -472,29 +472,49 @@ function Applications({ auth, employer = false }: { auth: any; employer?: boolea
 function Verification({ auth }: { auth: any }) {
   const [apps, setApps] = useState<Application[]>([]);
   const [message, setMessage] = useState("");
+  const [startingApplicationId, setStartingApplicationId] = useState<string | null>(null);
+  const requestInFlight = useRef(false);
   const [walletSession, setWalletSession] = useState<{ applicationTitle: string; hostedUrl: string; expiresAt?: string; requestedScopes: string[] } | null>(null);
   const [blockedConnection, setBlockedConnection] = useState<{ applicationId: string; connectionId: string } | null>(null);
   const [params] = useSearchParams();
   useEffect(() => { api("/api/applications").then((r) => r.json()).then((b) => setApps(safeList(b.applications))); }, []);
   async function verify(application: Application, reconnect = false) {
-    if (reconnect && blockedConnection?.applicationId === application.id) {
-      const revokeRes = await api(`/api/passid/connections/${blockedConnection.connectionId}/revoke`, { method: "POST" }, auth.csrf);
-      if (!revokeRes.ok) return setMessage("Unable to start a new PASSID session for this application.");
+    if (requestInFlight.current) return;
+    requestInFlight.current = true;
+    setStartingApplicationId(application.id);
+    try {
+      if (reconnect && blockedConnection?.applicationId === application.id) {
+        const revokeRes = await api(`/api/passid/connections/${blockedConnection.connectionId}/revoke`, { method: "POST" }, auth.csrf);
+        if (!revokeRes.ok) {
+          setMessage("Unable to start a new PASSID session for this application.");
+          return;
+        }
+      }
+      const res = await api("/api/passid/connect/sessions", { method: "POST", body: JSON.stringify({ application_id: application.id }) }, auth.csrf);
+      const body = await res.json();
+      if (!res.ok) {
+        setBlockedConnection(body.error === "passid_already_connected" && body.connection_id ? { applicationId: application.id, connectionId: body.connection_id } : null);
+        const wait = Number(body.retry_after_seconds ?? res.headers.get("Retry-After"));
+        const retryMessage = res.status === 429 && Number.isFinite(wait) && wait > 0
+          ? ` Try again in about ${Math.ceil(wait / 60)} minute${wait > 60 ? "s" : ""}.`
+          : "";
+        setMessage(`${authErrorMessage(body, "Unable to create PASSID session")}${retryMessage}`);
+        return;
+      }
+      setBlockedConnection(null);
+      setMessage("");
+      setWalletSession({
+        applicationTitle: application.title,
+        hostedUrl: body.hosted_url,
+        expiresAt: body.expires_at,
+        requestedScopes: safeList(body.requested_scopes),
+      });
+    } catch {
+      setMessage("Unable to reach CareerBridge. Please try again shortly.");
+    } finally {
+      requestInFlight.current = false;
+      setStartingApplicationId(null);
     }
-    const res = await api("/api/passid/connect/sessions", { method: "POST", body: JSON.stringify({ application_id: application.id }) }, auth.csrf);
-    const body = await res.json();
-    if (!res.ok) {
-      setBlockedConnection(body.error === "passid_already_connected" && body.connection_id ? { applicationId: application.id, connectionId: body.connection_id } : null);
-      return setMessage(authErrorMessage(body, "Unable to create PASSID session"));
-    }
-    setBlockedConnection(null);
-    setMessage("");
-    setWalletSession({
-      applicationTitle: application.title,
-      hostedUrl: body.hosted_url,
-      expiresAt: body.expires_at,
-      requestedScopes: safeList(body.requested_scopes),
-    });
   }
   async function copyWalletLink() {
     if (!walletSession) return;
@@ -527,7 +547,7 @@ function Verification({ auth }: { auth: any }) {
         {walletSession.expiresAt && <small>Expires {new Date(walletSession.expiresAt).toLocaleString()}</small>}
       </div>
     </div>}
-    <div className="grid-2">{apps.length ? apps.map((app) => <div className="data-panel" key={app.id}><h2>{app.title}</h2><p>Status: {app.status}</p><p>CareerBridge requests only approved PASSID scopes for this application.</p><button className="button" onClick={() => verify(app)}>Continue with PASSID</button>{blockedConnection?.applicationId === app.id && <button className="button secondary" type="button" onClick={() => verify(app, true)}>Start a new PASSID session</button>}</div>) : <EmptyState title="No applications to verify" text="Apply to a role first, then return here to approve PASSID consent for that application." action={<Link className="button secondary" to="/jobs">Browse jobs</Link>} />}</div>
+    <div className="grid-2">{apps.length ? apps.map((app) => <div className="data-panel" key={app.id}><h2>{app.title}</h2><p>Status: {app.status}</p><p>CareerBridge requests only approved PASSID scopes for this application.</p><button className="button" disabled={startingApplicationId !== null} onClick={() => verify(app)}>{startingApplicationId === app.id ? "Starting PASSID…" : "Continue with PASSID"}</button>{blockedConnection?.applicationId === app.id && <button className="button secondary" type="button" disabled={startingApplicationId !== null} onClick={() => verify(app, true)}>Start a new PASSID session</button>}</div>) : <EmptyState title="No applications to verify" text="Apply to a role first, then return here to approve PASSID consent for that application." action={<Link className="button secondary" to="/jobs">Browse jobs</Link>} />}</div>
   </section>;
 }
 

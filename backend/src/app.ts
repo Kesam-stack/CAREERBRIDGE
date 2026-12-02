@@ -231,21 +231,29 @@ export function createCareerBridgeApp(options: AppOptions = {}) {
   const app = new Hono();
   const passwordResetTestMode = env.PASSWORD_RESET_TEST_MODE && env.PASSID_ENVIRONMENT === "sandbox";
 
-  function consumeRateLimit(action: string, key: string, limit: number, windowMs: number): { allowed: boolean; retryAfterSeconds: number } {
-    const cutoff = now() - windowMs;
-    const keyHash = hmac(`${action}:${key}`, env.SESSION_SECRET);
+  function consumeRateLimits(checks: Array<{ action: string; key: string; limit: number; windowMs: number }>): { allowed: boolean; retryAfterSeconds: number } {
     return db.transaction(() => {
-      db.prepare("DELETE FROM security_rate_limit_events WHERE created_at < ?").run(now() - 1000 * 60 * 60 * 24 * 2);
-      const row = db.prepare("SELECT COUNT(*) AS count, MIN(created_at) AS oldest FROM security_rate_limit_events WHERE action=? AND key_hash=? AND created_at>=?")
-        .get(action, keyHash, cutoff) as any;
-      if (Number(row?.count ?? 0) >= limit) {
-        const retryAfterSeconds = Math.max(1, Math.ceil((Number(row?.oldest ?? now()) + windowMs - now()) / 1000));
+      const timestamp = now();
+      db.prepare("DELETE FROM security_rate_limit_events WHERE created_at < ?").run(timestamp - 1000 * 60 * 60 * 24 * 2);
+      const entries = checks.map(({ action, key, limit, windowMs }) => {
+        const keyHash = hmac(`${action}:${key}`, env.SESSION_SECRET);
+        const row = db.prepare("SELECT COUNT(*) AS count, MIN(created_at) AS oldest FROM security_rate_limit_events WHERE action=? AND key_hash=? AND created_at>=?")
+          .get(action, keyHash, timestamp - windowMs) as any;
+        return { action, keyHash, limit, windowMs, count: Number(row?.count ?? 0), oldest: Number(row?.oldest ?? timestamp) };
+      });
+      const blocked = entries.filter((entry) => entry.count >= entry.limit);
+      if (blocked.length) {
+        const retryAfterSeconds = Math.max(...blocked.map((entry) => Math.max(1, Math.ceil((entry.oldest + entry.windowMs - timestamp) / 1000))));
         return { allowed: false, retryAfterSeconds };
       }
-      db.prepare("INSERT INTO security_rate_limit_events (id,action,key_hash,created_at) VALUES (?,?,?,?)")
-        .run(randomId("rate"), action, keyHash, now());
+      const insert = db.prepare("INSERT INTO security_rate_limit_events (id,action,key_hash,created_at) VALUES (?,?,?,?)");
+      for (const entry of entries) insert.run(randomId("rate"), entry.action, entry.keyHash, timestamp);
       return { allowed: true, retryAfterSeconds: 0 };
     })();
+  }
+
+  function consumeRateLimit(action: string, key: string, limit: number, windowMs: number): { allowed: boolean; retryAfterSeconds: number } {
+    return consumeRateLimits([{ action, key, limit, windowMs }]);
   }
 
   function bindPassidSubject(candidateUserId: string, institutionSubjectId: string, connectionId: string): "bound" | "same" | "duplicate_identity" | "identity_mismatch" {
@@ -986,15 +994,16 @@ export function createCareerBridgeApp(options: AppOptions = {}) {
     // Sandbox runs power client demos where the same application is verified repeatedly in quick
     // succession; live keeps the tighter production-tuned limits.
     const isSandbox = env.PASSID_ENVIRONMENT === "sandbox";
-    const connectLimit = consumeRateLimit("passid_session", user.id, isSandbox ? 50 : 10, 1000 * 60 * 60);
+    const address = clientAddress(c);
+    // A missing proxy address is shared by every candidate. The authenticated
+    // account limit still applies, but a shared fallback must not block
+    // unrelated accounts from creating their own sessions.
+    const checks = [{ action: "passid_session", key: user.id, limit: isSandbox ? 50 : 10, windowMs: 1000 * 60 * 60 }];
+    if (address !== "unknown-client") checks.push({ action: "passid_session_network", key: address, limit: isSandbox ? 300 : 60, windowMs: 1000 * 60 * 60 });
+    const connectLimit = consumeRateLimits(checks);
     if (!connectLimit.allowed) {
       c.header("Retry-After", String(connectLimit.retryAfterSeconds));
       return c.json({ error: "passid_session_rate_limited", retry_after_seconds: connectLimit.retryAfterSeconds }, 429);
-    }
-    const networkConnectLimit = consumeRateLimit("passid_session_network", clientAddress(c), isSandbox ? 300 : 60, 1000 * 60 * 60);
-    if (!networkConnectLimit.allowed) {
-      c.header("Retry-After", String(networkConnectLimit.retryAfterSeconds));
-      return c.json({ error: "passid_session_rate_limited", retry_after_seconds: networkConnectLimit.retryAfterSeconds }, 429);
     }
 
     const state = randomId("state");
