@@ -691,6 +691,47 @@ describe("CareerBridge independent PASSID institution app", () => {
     const body = await res.json() as any;
     expect(body.error).toBe("passid_rate_limited");
     expect(body.passid_request_id).toBe("req_passid_rate_limited");
+    expect((db.prepare("SELECT COUNT(*) AS count FROM security_rate_limit_events WHERE action='passid_session'").get() as any).count).toBe(0);
+  });
+
+  it("does not turn an invalid PASSID key into an hour-long candidate lockout", async () => {
+    const db = new Database(":memory:");
+    migrate(db);
+    seed(db);
+    const created = createCareerBridgeApp({
+      env: baseEnv,
+      db,
+      passidClient: {
+        ...mockPassid(),
+        async createSession() {
+          const error = new Error("PASSID_API_401");
+          (error as any).status = 401;
+          (error as any).body = { error: { code: "INVALID_API_KEY" } };
+          throw error;
+        },
+      },
+    });
+    const auth = await login(created.app, "amara@careerbridge.test");
+    const application = await applyToDemoJob(created.app, auth);
+    const start = () => created.app.request("/api/passid/connect/sessions", {
+      method: "POST",
+      headers: { Cookie: auth.cookie, "Content-Type": "application/json", "X-CSRF-Token": auth.csrf },
+      body: JSON.stringify({ application_id: application.id }),
+    });
+
+    for (let i = 0; i < 5; i++) {
+      const response = await start();
+      expect(response.status).toBe(503);
+      expect((await response.json() as any).error).toBe("passid_configuration_error");
+    }
+    const blocked = await start();
+    expect(blocked.status).toBe(429);
+    expect((db.prepare("SELECT COUNT(*) AS count FROM security_rate_limit_events WHERE action='passid_session'").get() as any).count).toBe(0);
+    expect((db.prepare("SELECT COUNT(*) AS count FROM security_rate_limit_events WHERE action='passid_session_attempt'").get() as any).count).toBe(5);
+
+    db.prepare("UPDATE security_rate_limit_events SET created_at=? WHERE action='passid_session_attempt'").run(Date.now() - 61_000);
+    const afterCooldown = await start();
+    expect(afterCooldown.status).toBe(503);
   });
 
   it("validates callback state, retrieves the session server-side, and stores only permitted verification results", async () => {

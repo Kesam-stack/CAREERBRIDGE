@@ -72,6 +72,7 @@ function authErrorMessage(body: any, fallback: string) {
     invalid_login: "Enter a valid email address and password.",
     signup_rate_limited: "Too many signup attempts were made from this network. Please wait and try again.",
     passid_session_rate_limited: "CareerBridge is temporarily limiting new PASSID sessions. Please wait before trying again.",
+    passid_configuration_error: "PASSID Connect needs setup attention. Please contact CareerBridge support; retrying now will not resolve it.",
     passid_already_connected: "PASSID is already connected for this application.",
     passid_identity_conflict: "This account needs identity review before PASSID can be used again.",
   };

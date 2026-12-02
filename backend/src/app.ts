@@ -231,7 +231,7 @@ export function createCareerBridgeApp(options: AppOptions = {}) {
   const app = new Hono();
   const passwordResetTestMode = env.PASSWORD_RESET_TEST_MODE && env.PASSID_ENVIRONMENT === "sandbox";
 
-  function consumeRateLimits(checks: Array<{ action: string; key: string; limit: number; windowMs: number }>): { allowed: boolean; retryAfterSeconds: number } {
+  function consumeRateLimits(checks: Array<{ action: string; key: string; limit: number; windowMs: number }>): { allowed: boolean; retryAfterSeconds: number; events: Array<{ action: string; id: string }> } {
     return db.transaction(() => {
       const timestamp = now();
       db.prepare("DELETE FROM security_rate_limit_events WHERE created_at < ?").run(timestamp - 1000 * 60 * 60 * 24 * 2);
@@ -244,11 +244,12 @@ export function createCareerBridgeApp(options: AppOptions = {}) {
       const blocked = entries.filter((entry) => entry.count >= entry.limit);
       if (blocked.length) {
         const retryAfterSeconds = Math.max(...blocked.map((entry) => Math.max(1, Math.ceil((entry.oldest + entry.windowMs - timestamp) / 1000))));
-        return { allowed: false, retryAfterSeconds };
+        return { allowed: false, retryAfterSeconds, events: [] };
       }
       const insert = db.prepare("INSERT INTO security_rate_limit_events (id,action,key_hash,created_at) VALUES (?,?,?,?)");
-      for (const entry of entries) insert.run(randomId("rate"), entry.action, entry.keyHash, timestamp);
-      return { allowed: true, retryAfterSeconds: 0 };
+      const events = entries.map((entry) => ({ action: entry.action, id: randomId("rate") }));
+      for (let i = 0; i < entries.length; i++) insert.run(events[i].id, entries[i].action, entries[i].keyHash, timestamp);
+      return { allowed: true, retryAfterSeconds: 0, events };
     })();
   }
 
@@ -998,7 +999,10 @@ export function createCareerBridgeApp(options: AppOptions = {}) {
     // A missing proxy address is shared by every candidate. The authenticated
     // account limit still applies, but a shared fallback must not block
     // unrelated accounts from creating their own sessions.
-    const checks = [{ action: "passid_session", key: user.id, limit: isSandbox ? 50 : 10, windowMs: 1000 * 60 * 60 }];
+    const checks = [
+      { action: "passid_session_attempt", key: user.id, limit: 5, windowMs: 1000 * 60 },
+      { action: "passid_session", key: user.id, limit: isSandbox ? 50 : 10, windowMs: 1000 * 60 * 60 },
+    ];
     if (address !== "unknown-client") checks.push({ action: "passid_session_network", key: address, limit: isSandbox ? 300 : 60, windowMs: 1000 * 60 * 60 });
     const connectLimit = consumeRateLimits(checks);
     if (!connectLimit.allowed) {
@@ -1041,6 +1045,12 @@ export function createCareerBridgeApp(options: AppOptions = {}) {
       });
     } catch (error) {
       db.prepare("UPDATE passid_sessions SET status='failed' WHERE id=?").run(sessionRecordId);
+      // Failed upstream calls are still subject to the short attempt limit,
+      // but must not exhaust the hourly allowance for successful sessions.
+      const refund = db.prepare("DELETE FROM security_rate_limit_events WHERE id=?");
+      for (const event of connectLimit.events) {
+        if (event.action !== "passid_session_attempt") refund.run(event.id);
+      }
       const errorBody = (error as any)?.body ?? {};
       console.error("[passid.session.create error]", { 
         status: (error as any)?.status,
@@ -1049,6 +1059,9 @@ export function createCareerBridgeApp(options: AppOptions = {}) {
       });
       const status = (error as any)?.status === 429 ? 429 : 502;
       const retryAfterSeconds = (error as any)?.retryAfterSeconds;
+      if ((error as any)?.status === 401 || errorBody?.error?.code === "LIVE_MODE_NOT_ENABLED") {
+        return c.json({ error: "passid_configuration_error", message: "PASSID Connect needs an administrator to check its live access and API key." }, 503);
+      }
       if (status === 429) {
         if (retryAfterSeconds != null) c.header("Retry-After", String(retryAfterSeconds));
         return c.json({
