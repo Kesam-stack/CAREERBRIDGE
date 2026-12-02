@@ -630,9 +630,20 @@ describe("CareerBridge independent PASSID institution app", () => {
     });
     expect(first.status).toBe(200);
 
+    const userKeyHash = hmac(`passid_session:${auth.user.id}`, baseEnv.SESSION_SECRET);
+    const networkKeyHash = hmac("passid_session_network:192.0.2.1", baseEnv.SESSION_SECRET);
+    const insertRateLimitEvent = db.prepare("INSERT INTO security_rate_limit_events (id,action,key_hash,created_at) VALUES (?,?,?,?)");
+    const timestamp = Date.now();
+    for (let i = 0; i < 50; i++) {
+      insertRateLimitEvent.run(randomId("rate"), "passid_session", userKeyHash, timestamp);
+    }
+    for (let i = 0; i < 300; i++) {
+      insertRateLimitEvent.run(randomId("rate"), "passid_session_network", networkKeyHash, timestamp);
+    }
+
     const second = await created.app.request("/api/passid/connect/sessions", {
       method: "POST",
-      headers: { Cookie: auth.cookie, "Content-Type": "application/json", "X-CSRF-Token": auth.csrf },
+      headers: { Cookie: auth.cookie, "Content-Type": "application/json", "X-CSRF-Token": auth.csrf, "X-Real-IP": "192.0.2.1" },
       body: JSON.stringify({ application_id: application.id }),
     });
     expect(second.status).toBe(200);
@@ -749,18 +760,16 @@ describe("CareerBridge independent PASSID institution app", () => {
     const secondBody = await secondSession.json() as any;
     expect(secondBody.reused).toBeUndefined();
 
-    const secondSessionRow = db.prepare("SELECT * FROM passid_sessions WHERE application_id=? ORDER BY created_at DESC LIMIT 1").get(application.id) as any;
+    const secondSessionRow = db.prepare("SELECT * FROM passid_sessions WHERE application_id=? AND used_at IS NULL ORDER BY created_at DESC LIMIT 1").get(application.id) as any;
     const secondState = "state_demo_round_2";
     db.prepare("UPDATE passid_sessions SET state_hash=? WHERE id=?").run(hmac(secondState, baseEnv.SESSION_SECRET), secondSessionRow.id);
     const secondCallback = await app.request(`/api/passid/callback?state=${secondState}`, { redirect: "manual" });
     expect(secondCallback.headers.get("location")).toContain("result=success");
   });
 
-  it("raises the PASSID Connect session rate limit for sandbox so client demos aren't throttled", async () => {
+  it("does not charge repeated requests that reuse a pending PASSID session", async () => {
     const auth = await login(app, "amara@careerbridge.test");
     const application = await applyToDemoJob(app, auth);
-    // The same still-pending session is reused (and still counted against the rate limit) on
-    // every call, so looping past the old production limit of 10 proves the sandbox bump to 50.
     for (let i = 0; i < 12; i++) {
       const res = await app.request("/api/passid/connect/sessions", {
         method: "POST",
@@ -769,6 +778,12 @@ describe("CareerBridge independent PASSID institution app", () => {
       });
       expect(res.status).toBe(200);
     }
+    const userKeyHash = hmac(`passid_session:${auth.user.id}`, baseEnv.SESSION_SECRET);
+    const networkKeyHash = hmac("passid_session_network:unknown-client", baseEnv.SESSION_SECRET);
+    const userRateLimitCount = db.prepare("SELECT COUNT(*) AS count FROM security_rate_limit_events WHERE action='passid_session' AND key_hash=?").get(userKeyHash) as any;
+    const networkRateLimitCount = db.prepare("SELECT COUNT(*) AS count FROM security_rate_limit_events WHERE action='passid_session_network' AND key_hash=?").get(networkKeyHash) as any;
+    expect(userRateLimitCount.count).toBe(1);
+    expect(networkRateLimitCount.count).toBe(1);
   });
 
   it("uses PKCE and exchanges the one-time code before trusting a live callback", async () => {
